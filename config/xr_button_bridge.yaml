@@ -22,16 +22,16 @@ trigger:
 
 # Edge-triggered std_msgs/Bool (True once on press, False once on release)
 buttons:
-  left_trigger:     /xr/left/trigger
+  left_trigger:     [/xr/left/trigger, /left_button]    # left pump (index-finger trigger, ON at >= threshold)
   left_squeeze:     /xr/left/squeeze
   left_x:           /xr/left/x
-  left_y:           [/xr/left/y, /left_button]     # /left_button kept for backward compatibility
-  left_thumbstick:  /left_button
-  right_trigger:    /xr/right/trigger
+  left_y:           /xr/left/y
+  left_thumbstick:  /xr/left/thumbstick
+  right_trigger:    [/xr/right/trigger, /cylinder_button]  # cylinder (index-finger trigger, ON at >= threshold)
   right_squeeze:    /xr/right/squeeze
   right_a:          /xr/right/a
-  right_b:          [/xr/right/b, /right_button]   # /right_button kept for backward compatibility
-  right_thumbstick: /cylinder_butoon
+  right_b:          /xr/right/b
+  right_thumbstick: /xr/right/thumbstick
 
 # Continuous std_msgs/Float32 at publish_hz
 values:
@@ -51,4 +51,27 @@ values:
 joy:
   topic: /xr/joy
   frame_id: xr_controller
+
+# Walking command from the thumbsticks: geometry_msgs/Twist, continuous at `rate`
+#   translation stick: push forward -> +linear.x, push left -> +linear.y
+#   rotation stick:    push left    -> +angular.z (CCW)
+#   zero is published while no controller packets arrive (timeout above)
+cmd_vel:
+  topic: /cmd_vel    # null to disable
+  rate: 50.0                # [Hz]
+  linear_stick: left       # left / right
+  angular_stick: right       # left / right
+  max_linear: 0.3           # [m/s]   at full stick
+  max_angular: 0.3          # [rad/s] at full stick
+  deadzone: 0.05            # stick values below this are treated as 0 (rescaled outside)
+
+# Hold status from the MCU (reverse direction: ROS -> teleop XR HUD)
+#   std_msgs/Float32 [V] is forwarded to teleop_hand_and_arm_button.py over UDP ('<f')
+#   and shown at the top-right of the XR view: red (< 2.5 V), green (>= 2.5 V), gray (no data).
+#   The threshold is set on the teleop side: --hold-status-threshold (default 2.5)
+hold_status:
+  topic: /hold_status     # null to disable
+  udp_host: auto          # auto = IP the controller packets come from (fallback 127.0.0.1)
+  udp_port: 9871          # must match teleop --hold-status-port
+  timeout: 2.0            # [s] keep re-sending the last value at 10 Hz while it is newer than this
 

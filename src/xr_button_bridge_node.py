@@ -21,6 +21,18 @@ Published topics (names from YAML):
     values.*   std_msgs/Float32  continuous at publish_hz
     joy.topic  sensor_msgs/Joy   continuous at publish_hz
 If no packet arrives for `timeout` seconds, all inputs are released / zeroed.
+
+cmd_vel (cmd_vel.topic, geometry_msgs/Twist, continuous at cmd_vel.rate):
+    right stick -> translation   linear.x  = -R_stick_y * max_linear   (push forward = +x)
+                                 linear.y  = -R_stick_x * max_linear   (push left    = +y)
+    left stick  -> rotation      angular.z = -L_stick_x * max_angular  (push left    = +yaw, CCW)
+    (which stick does what is configurable; zero is published while no packets arrive)
+
+Hold status (reverse direction, ROS -> teleop):
+    subscribes hold_status.topic (std_msgs/Float32, e.g. from the MCU) and forwards
+    the value to teleop over UDP ('<f', 4 bytes) so it is shown as a red/green HUD in XR.
+    Sent on every message and re-sent at 10 Hz while the last message is newer
+    than hold_status.timeout.
 """
 
 import argparse
@@ -33,8 +45,10 @@ import time
 import yaml
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Bool, Float32
 from sensor_msgs.msg import Joy
+from geometry_msgs.msg import Twist
 
 
 FMT = '<10?8f'
@@ -140,6 +154,48 @@ class XrButtonBridge(Node):
         self._values = [0.0] * len(VALUE_KEYS)
         self._last_rx = None
         self._stale = True
+        self._last_src_ip = None   # IP the controller packets come from (= teleop host)
+
+        # ---- cmd_vel: sticks -> geometry_msgs/Twist ----
+        cv = cfg.get('cmd_vel') or {}
+        cv_topics = _topics(cv.get('topic', '/cmd_vel'))
+        self.pub_cmd_vel = [self.create_publisher(Twist, t, qos) for t in cv_topics]
+        self.cv_max_lin = float(cv.get('max_linear', 0.3))
+        self.cv_max_ang = float(cv.get('max_angular', 0.3))
+        self.cv_deadzone = float(cv.get('deadzone', 0.05))
+        lin_side = str(cv.get('linear_stick', 'right'))
+        ang_side = str(cv.get('angular_stick', 'left'))
+        for name, side in (('linear_stick', lin_side), ('angular_stick', ang_side)):
+            if side not in ('left', 'right'):
+                raise ValueError(f'cmd_vel.{name} must be "left" or "right", got {side!r}')
+        self.cv_lin_ix = VALUE_KEYS.index(f'{lin_side}_stick_x')
+        self.cv_lin_iy = VALUE_KEYS.index(f'{lin_side}_stick_y')
+        self.cv_ang_ix = VALUE_KEYS.index(f'{ang_side}_stick_x')
+        if self.pub_cmd_vel:
+            self.create_timer(1.0 / float(cv.get('rate', 50.0)), self._publish_cmd_vel)
+        self.get_logger().info(
+            f'cmd_vel -> {cv_topics or "(disabled)"}: translation={lin_side} stick, rotation={ang_side} stick, '
+            f'max {self.cv_max_lin:.2f} m/s / {self.cv_max_ang:.2f} rad/s, deadzone {self.cv_deadzone:.2f}')
+
+        # ---- hold status: ROS topic -> UDP -> teleop HUD ----
+        hs = cfg.get('hold_status') or {}
+        self.hs_topic = hs.get('topic', '/hold_status')
+        self.hs_host = str(hs.get('udp_host', 'auto'))
+        self.hs_port = int(hs.get('udp_port', 9871))
+        self.hs_timeout = float(hs.get('timeout', 2.0))
+        self._hs_value = None
+        self._hs_stamp = 0.0
+        self._hs_logged = False
+        if self.hs_topic:
+            # sensor_data QoS (best effort) also matches reliable publishers, and is required for
+            # best-effort publishers such as micro-ROS
+            self.create_subscription(Float32, self.hs_topic, self._on_hold_status, qos_profile_sensor_data)
+            self.hs_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.hs_sock.setblocking(False)
+            self.create_timer(0.1, self._resend_hold_status)
+            self.get_logger().info(
+                f'hold status {self.hs_topic} -> UDP {self.hs_host}:{self.hs_port} '
+                f'(auto = source IP of controller packets, fallback 127.0.0.1)')
 
         self.create_timer(0.005, self._poll)                # 200 Hz UDP drain + edges
         self.create_timer(1.0 / publish_hz, self._publish)  # continuous stream
@@ -148,7 +204,7 @@ class XrButtonBridge(Node):
         latest = None
         while True:
             try:
-                data, _ = self.sock.recvfrom(128)
+                data, src = self.sock.recvfrom(128)
             except BlockingIOError:
                 break
             except Exception as e:
@@ -160,6 +216,7 @@ class XrButtonBridge(Node):
                     throttle_duration_sec=2.0)
                 continue
             latest = data
+            self._last_src_ip = src[0]
 
         now = time.monotonic()
         if latest is not None:
@@ -190,6 +247,47 @@ class XrButtonBridge(Node):
                 self.get_logger().info(f'{BUTTON_KEYS[i]} {"pressed" if new else "released"}')
         self._buttons = buttons
         self._values = values
+
+    def _dz(self, v):
+        """deadzone with rescaling so that output is continuous and reaches 1.0 at full stick"""
+        v = max(-1.0, min(1.0, v))
+        dz = self.cv_deadzone
+        if abs(v) <= dz:
+            return 0.0
+        return (abs(v) - dz) / (1.0 - dz) * (1.0 if v > 0 else -1.0)
+
+    def _publish_cmd_vel(self):
+        v = self._values  # zeroed automatically when packets time out
+        msg = Twist()
+        # "+ 0.0" turns -0.0 into 0.0 (cosmetic for `ros2 topic echo`)
+        msg.linear.x = -self._dz(v[self.cv_lin_iy]) * self.cv_max_lin + 0.0
+        msg.linear.y = -self._dz(v[self.cv_lin_ix]) * self.cv_max_lin + 0.0
+        msg.angular.z = -self._dz(v[self.cv_ang_ix]) * self.cv_max_ang + 0.0
+        for pub in self.pub_cmd_vel:
+            pub.publish(msg)
+
+    def _hold_status_dest(self):
+        if self.hs_host.lower() == 'auto':
+            return (self._last_src_ip or '127.0.0.1', self.hs_port)
+        return (self.hs_host, self.hs_port)
+
+    def _send_hold_status(self):
+        try:
+            self.hs_sock.sendto(struct.pack('<f', self._hs_value), self._hold_status_dest())
+        except Exception as e:
+            self.get_logger().warn(f'hold status send failed: {e}', throttle_duration_sec=2.0)
+
+    def _on_hold_status(self, msg):
+        self._hs_value = float(msg.data)
+        self._hs_stamp = time.monotonic()
+        if not self._hs_logged:
+            self.get_logger().info(f'receiving {self.hs_topic} ({self._hs_value:.3f}) -> {self._hold_status_dest()}')
+            self._hs_logged = True
+        self._send_hold_status()
+
+    def _resend_hold_status(self):
+        if self._hs_value is not None and time.monotonic() - self._hs_stamp <= self.hs_timeout:
+            self._send_hold_status()
 
     def _publish(self):
         if self.pub_joy:
